@@ -2,7 +2,7 @@
 set -e
 
 # ==== Config ====
-ZIP_URL="https://github.com/parhampahlevann/backhoule/releases/latest/download/backhaul-core.zip"
+ZIP_URL="https://github.com/user-attachments/files/30729282/backhaul-core.zip"
 DEST_DIR="/root"
 ZIP_NAME="backhaul-core.zip"
 
