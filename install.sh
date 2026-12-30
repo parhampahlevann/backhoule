@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-SCRIPT_VERSION="v1.1.0-fixed"
+SCRIPT_VERSION="v1.2.0-fixed-ipv6"
 service_dir="/etc/systemd/system"
 config_dir="/root/backhaul-core"
 CERT_DIR="/root/backhaul-core/cert_files"
@@ -190,6 +190,78 @@ validate_ipv4() {
     return 0
 }
 
+validate_ipv6() {
+    local ip="$1"
+    # Strip optional zone ID (e.g. fe80::1%eth0)
+    ip="${ip%%%*}"
+    [[ -z "$ip" || "$ip" != *:* ]] && return 1
+    if command -v python3 &> /dev/null; then
+        python3 -c 'import ipaddress, sys; ipaddress.IPv6Address(sys.argv[1])' "$ip" &> /dev/null
+        return $?
+    fi
+    # Pure bash fallback for IPv6 validation (handles :: compression and IPv4-mapped suffix)
+    [[ "$ip" =~ ^[0-9a-fA-F:.]+$ ]] || return 1
+    # Reject single leading/trailing colon (only "::" is allowed at edges)
+    [[ "$ip" == :* && "$ip" != ::* ]] && return 1
+    [[ "$ip" == *: && "$ip" != *:: ]] && return 1
+    # At most one "::"
+    local rest="${ip#*::}"
+    if [[ "$rest" != "$ip" && "$rest" == *::* ]]; then
+        return 1
+    fi
+    # Cannot have triple colons
+    [[ "$ip" == *:::* ]] && return 1
+    local left right
+    local -a lparts=() rparts=()
+    local groups=0 part
+    if [[ "$ip" == *::* ]]; then
+        left="${ip%%::*}"
+        right="${ip#*::}"
+        [[ -n "$left" ]] && IFS=':' read -r -a lparts <<< "$left"
+        [[ -n "$right" ]] && IFS=':' read -r -a rparts <<< "$right"
+    else
+        IFS=':' read -r -a lparts <<< "$ip"
+    fi
+    for part in "${lparts[@]}"; do
+        [[ "$part" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        ((groups++))
+    done
+    local rcount=${#rparts[@]} idx=0
+    for part in "${rparts[@]}"; do
+        ((idx++))
+        if [[ $idx -eq $rcount && "$part" == *.* ]]; then
+            validate_ipv4 "$part" || return 1
+            ((groups += 2))
+        else
+            [[ "$part" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+            ((groups++))
+        fi
+    done
+    if [[ "$ip" != *::* && $rcount -eq 0 && ${#lparts[@]} -gt 0 ]]; then
+        local last="${lparts[$((${#lparts[@]} - 1))]}"
+        if [[ "$last" == *.* ]]; then
+            # Recount properly for uncompressed IPv4-mapped IPv6
+            groups=0
+            local lcount=${#lparts[@]} li=0
+            for part in "${lparts[@]}"; do
+                ((li++))
+                if [[ $li -eq $lcount ]]; then
+                    validate_ipv4 "$part" || return 1
+                    ((groups += 2))
+                else
+                    [[ "$part" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+                    ((groups++))
+                fi
+            done
+        fi
+    fi
+    if [[ "$ip" == *::* ]]; then
+        (( groups < 8 )) && return 0 || return 1
+    else
+        (( groups == 8 )) && return 0 || return 1
+    fi
+}
+
 validate_cidr() {
     local cidr="$1"
     if [[ ! "$cidr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]{1,2})$ ]]; then
@@ -260,6 +332,17 @@ detect_server_ip() {
         ip=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | head -n1)
     fi
     printf '%s' "$ip"
+}
+
+detect_server_ipv6() {
+    local ip6=""
+    if command -v ip &> /dev/null; then
+        ip6=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+        if [[ -z "$ip6" ]]; then
+            ip6=$(ip -6 addr show scope global 2>/dev/null | awk '/inet6 / {sub(/\/.*/, "", $2); print $2; exit}')
+        fi
+    fi
+    printf '%s' "$ip6"
 }
 
 detect_default_interface() {
@@ -390,49 +473,107 @@ reset_config() {
 
 prompt_connection_section() {
     local mode="$1"  # server or client
-    colorize blue "━━━ Connection Configuration ━━━" bold
+    colorize blue "━━━ Connection Configuration (IPv4 / IPv6) ━━━" bold
     if [[ "$mode" == "server" ]]; then
-        while true; do
-            prompt_with_default "Bind Address" ":8443" CONFIG[bind_addr]
-            CONFIG[bind_addr]="$(trim "${CONFIG[bind_addr]}")"
-            if [[ -z "${CONFIG[bind_addr]}" ]]; then
-                colorize red "Bind address cannot be empty."
-                continue
-            fi
-            if [[ "${CONFIG[bind_addr]}" =~ ^[0-9]+$ ]]; then
-                CONFIG[bind_addr]=":${CONFIG[bind_addr]}"
-            fi
-            local bind_port="${CONFIG[bind_addr]##*:}"
-            if [[ "${CONFIG[bind_addr]}" == *:* ]] && validate_port "$bind_port"; then
-                break
-            fi
-            colorize red "Invalid format. Use :Port, IP:Port, or [IPv6]:Port (port 1-65535)."
-        done
+        local bind_mode bind_port bind_host custom_addr
+        prompt_choice "Select Bind Address Mode" "1" bind_mode \
+            "Dual-Stack (:Port — accepts IPv4 & IPv6)" \
+            "IPv6 Wildcard ([::]:Port — accepts IPv6 & IPv4)" \
+            "Custom (IPv4:Port or [IPv6]:Port)"
+        case "$bind_mode" in
+            "Dual-Stack"*)
+                prompt_int "Listen Port" "8443" bind_port 1 65535
+                CONFIG[bind_addr]=":${bind_port}"
+                ;;
+            "IPv6 Wildcard"*)
+                prompt_int "Listen Port" "8443" bind_port 1 65535
+                CONFIG[bind_addr]="[::]:${bind_port}"
+                ;;
+            *)
+                while true; do
+                    prompt_with_default "Bind Address (IPv4:Port or [IPv6]:Port)" "[::]:8443" custom_addr
+                    custom_addr="$(trim "$custom_addr")"
+                    if [[ -z "$custom_addr" ]]; then
+                        colorize red "Bind address cannot be empty."
+                        continue
+                    fi
+                    if [[ "$custom_addr" =~ ^[0-9]+$ ]]; then
+                        custom_addr=":${custom_addr}"
+                    fi
+                    if [[ "$custom_addr" =~ ^:([0-9]{1,5})$ ]]; then
+                        bind_port="${BASH_REMATCH[1]}"
+                        if validate_port "$bind_port"; then
+                            CONFIG[bind_addr]="$custom_addr"
+                            break
+                        fi
+                    elif [[ "$custom_addr" =~ ^\[([^]]+)\]:([0-9]{1,5})$ ]]; then
+                        bind_host="${BASH_REMATCH[1]}"
+                        bind_port="${BASH_REMATCH[2]}"
+                        if validate_ipv6 "$bind_host" && validate_port "$bind_port"; then
+                            CONFIG[bind_addr]="$custom_addr"
+                            break
+                        fi
+                    elif [[ "$custom_addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:([0-9]{1,5})$ ]]; then
+                        bind_host="${custom_addr%:*}"
+                        bind_port="${BASH_REMATCH[2]}"
+                        if validate_ipv4 "$bind_host" && validate_port "$bind_port"; then
+                            CONFIG[bind_addr]="$custom_addr"
+                            break
+                        fi
+                    fi
+                    colorize red "Invalid format. Use :Port, IPv4:Port, or [IPv6]:Port (e.g. [2001:db8::1]:8443)."
+                done
+                ;;
+        esac
     else
+        local remote_host remote_port
         while true; do
-            echo -ne "[*] IRAN Server Address [IP:Port], [IPv6]:Port, or [Domain:Port]: "
+            echo -ne "[*] IRAN Server Address [IPv4:Port], [[IPv6]:Port], or [Domain:Port]: "
             read -r CONFIG[remote_addr]
             CONFIG[remote_addr]="$(trim "${CONFIG[remote_addr]}")"
             if [[ -z "${CONFIG[remote_addr]}" ]]; then
                 colorize red "Server address cannot be empty."
                 continue
             fi
-            if [[ "${CONFIG[remote_addr]}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$ || \
-                  "${CONFIG[remote_addr]}" =~ ^\[[0-9a-fA-F:]+\]:[0-9]{1,5}$ || \
-                  "${CONFIG[remote_addr]}" =~ ^[a-zA-Z0-9.-]+:[0-9]{1,5}$ ]]; then
-                local remote_port="${CONFIG[remote_addr]##*:}"
+            if [[ "${CONFIG[remote_addr]}" =~ ^\[([^]]+)\]:([0-9]{1,5})$ ]]; then
+                remote_host="${BASH_REMATCH[1]}"
+                remote_port="${BASH_REMATCH[2]}"
+                if validate_ipv6 "$remote_host" && validate_port "$remote_port"; then
+                    break
+                fi
+                colorize red "Invalid IPv6 address or port (e.g. [2001:db8::1]:8443, port 1-65535)."
+            elif [[ "${CONFIG[remote_addr]}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:([0-9]{1,5})$ ]]; then
+                remote_host="${CONFIG[remote_addr]%:*}"
+                remote_port="${BASH_REMATCH[2]}"
+                if validate_ipv4 "$remote_host" && validate_port "$remote_port"; then
+                    break
+                fi
+                colorize red "Invalid IPv4 address or port (port 1-65535)."
+            elif [[ "${CONFIG[remote_addr]}" =~ ^[a-zA-Z0-9.-]+:([0-9]{1,5})$ ]]; then
+                remote_port="${BASH_REMATCH[1]}"
                 if validate_port "$remote_port"; then
                     break
                 fi
                 colorize red "Invalid port. Must be between 1 and 65535."
             else
-                colorize red "Invalid format. Use IP:Port, [IPv6]:Port, or Domain:Port."
+                colorize red "Invalid format. Use IPv4:Port, [IPv6]:Port, or Domain:Port."
             fi
         done
         if [[ "${CONFIG[transport_type]}" == "ws" || "${CONFIG[transport_type]}" == "wss" || "${CONFIG[transport_type]}" == "wsmux" || "${CONFIG[transport_type]}" == "wssmux" || "${CONFIG[transport_type]}" == "xwsmux" ]]; then
-            echo -ne "[-] Edge IP/Domain (optional, press Enter to skip): "
-            read -r CONFIG[edge_ip]
-            CONFIG[edge_ip]="$(trim "${CONFIG[edge_ip]}")"
+            while true; do
+                echo -ne "[-] Edge IPv4 / IPv6 / Domain (optional, press Enter to skip): "
+                read -r CONFIG[edge_ip]
+                CONFIG[edge_ip]="$(trim "${CONFIG[edge_ip]}")"
+                [[ -z "${CONFIG[edge_ip]}" ]] && break
+                # Strip accidental brackets around bare IPv6 host
+                if [[ "${CONFIG[edge_ip]}" =~ ^\[([^]]+)\]$ ]]; then
+                    CONFIG[edge_ip]="${BASH_REMATCH[1]}"
+                fi
+                if validate_ipv4 "${CONFIG[edge_ip]}" || validate_ipv6 "${CONFIG[edge_ip]}" || [[ "${CONFIG[edge_ip]}" =~ ^[a-zA-Z0-9.-]+$ ]]; then
+                    break
+                fi
+                colorize red "Invalid Edge address. Enter a valid IPv4, IPv6, or domain."
+            done
         fi
         CONFIG[dial_timeout]="10"
         CONFIG[retry_interval]="3"
@@ -684,7 +825,7 @@ prompt_ports_section() {
         echo ""
     else
         colorize blue "━━━ Port Mapping Configuration (tun helper) ━━━" bold
-        colorize magenta "Forwarder: 'backhaul' for TCP only, 'iptables' for TCP + UDP"
+        colorize magenta "Forwarder: 'backhaul' for TCP (IPv4+IPv6), 'iptables' for TCP+UDP (IPv4 only in core)"
         prompt_choice "Select Forwarder" "1" CONFIG[forwarder] "backhaul" "iptables"
         echo ""
         colorize green "Supported formats:"
@@ -803,7 +944,8 @@ prompt_ipx_section() {
     local is_ipx="$1"
     local mode="$2"
     [[ "$is_ipx" != "true" ]] && return
-    colorize blue "━━━ IPX Configuration ━━━" bold
+    colorize blue "━━━ IPX Configuration (IPv4 only in core) ━━━" bold
+    colorize yellow "Note: backhaul_premium's IPX engine (icmp/ipip/udp/tcp/gre/bip) only supports IPv4 outer addresses. For IPv6 outer connectivity, use tun+tcp or another transport."
     CONFIG[ipx_mode]="$mode"
     local available_profiles=("icmp" "ipip" "udp" "tcp" "gre" "bip")
     prompt_choice "Select IPX Profile" "4" CONFIG[ipx_profile] "${available_profiles[@]}"
@@ -1065,8 +1207,10 @@ EOF
 }
 
 SERVER_IP="$(detect_server_ip)"
-SERVER_COUNTRY=$(curl -sS --max-time 1 "http://ipwhois.app/json/$SERVER_IP" 2>/dev/null | jq -r '.country // empty' 2>/dev/null)
-SERVER_ISP=$(curl -sS --max-time 1 "http://ipwhois.app/json/$SERVER_IP" 2>/dev/null | jq -r '.isp // empty' 2>/dev/null)
+SERVER_IPV6="$(detect_server_ipv6)"
+SERVER_LOOKUP_IP="${SERVER_IP:-$SERVER_IPV6}"
+SERVER_COUNTRY=$(curl -sS --max-time 1 "http://ipwhois.app/json/$SERVER_LOOKUP_IP" 2>/dev/null | jq -r '.country // empty' 2>/dev/null)
+SERVER_ISP=$(curl -sS --max-time 1 "http://ipwhois.app/json/$SERVER_LOOKUP_IP" 2>/dev/null | jq -r '.isp // empty' 2>/dev/null)
 
 display_logo() {
     echo -e "\033[36m"
@@ -1086,7 +1230,8 @@ EOF
 
 display_server_info() {
     echo -e "\e[93m═══════════════════════════════════════════\e[0m"
-    echo -e "\033[36mIP Address:\033[0m $SERVER_IP"
+    echo -e "\033[36mIPv4 Address:\033[0m ${SERVER_IP:-N/A}"
+    [[ -n "$SERVER_IPV6" ]] && echo -e "\033[36mIPv6 Address:\033[0m $SERVER_IPV6"
     echo -e "\033[36mLocation:\033[0m $SERVER_COUNTRY"
     echo -e "\033[36mDatacenter:\033[0m $SERVER_ISP"
 }
